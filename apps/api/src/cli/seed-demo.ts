@@ -25,11 +25,19 @@
  * admin signs in through that API and must see the demo hospital: this proves the deployed API
  * uses the same database. The local mail and payment checks do not apply (they protect the API
  * this process would otherwise start); the deployed API uses its own settings, and the one online
- * payment of the story is recorded in cash because production has no test checkout. The password comes from DEMO_PASSWORD (.env); it is
- * never printed or stored in the repository. API dates follow the hospital's time zone; the API
- * refuses back-dated bookings, so the demo history is dated on the day the seed runs.
+ * payment of the story is recorded in cash because production has no test checkout.
+ *
+ * Password: DEMO_PASSWORD (.env) if set, otherwise generated once and kept in the git-ignored
+ * demo-credentials.local.txt; it is never printed or committed. The access guide (codes, accounts,
+ * password) is written to the git-ignored demo-access.local.md from what is in the database.
+ *
+ * Hospitals: Sunrise gets the populated story; two partner hospitals (Greenfield, CityCare) get a
+ * full set of staff logins and a bookable doctor. API dates follow the hospital's time zone; the
+ * API refuses back-dated bookings, so the demo history is dated on the day the seed runs.
  */
 import { randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
 import type { INestApplication } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
@@ -380,6 +388,324 @@ export async function seedFoundation(prisma: PrismaClient, password: string) {
     created.push(p.email);
   }
   return created;
+}
+
+/**
+ * Two more demo hospitals with a full set of staff logins and one doctor each, so evaluators can
+ * try patient registration with several hospital codes and see tenant isolation between hospitals.
+ * Sunrise (above) carries the populated story. Same rules as the foundation: fixed ids, looked up
+ * first, created only when missing, never changed or removed.
+ */
+export const PARTNER_HOSPITALS = [
+  {
+    key: 'greenfield',
+    id: id(0x200),
+    code: 'DEMOGREEN',
+    name: 'Greenfield Medical Centre (Demo)',
+    phone: '+919000020000',
+    licence: 'DEMO-LIC-0002',
+    dept: { general: id(0x211), lab: id(0x212) },
+    staff: {
+      admin: ['Suresh', 'Pillai'],
+      nurse: ['Anjali', 'Das'],
+      reception: ['Vivek', 'Shah'],
+      lab: ['Meena', 'Iqbal'],
+      pharmacy: ['Ravi', 'Gowda'],
+      accounts: ['Kiran', 'Bose'],
+    },
+    doctor: {
+      first: 'Rohit',
+      last: 'Nair',
+      specialisation: 'General Medicine',
+      reg: 'DEMO-REG-2001',
+    },
+  },
+  {
+    key: 'citycare',
+    id: id(0x300),
+    code: 'DEMOCITY',
+    name: 'CityCare General Hospital (Demo)',
+    phone: '+919000030000',
+    licence: 'DEMO-LIC-0003',
+    dept: { general: id(0x311), lab: id(0x312) },
+    staff: {
+      admin: ['Farah', 'Khan'],
+      nurse: ['Joseph', 'Mathew'],
+      reception: ['Divya', 'Reddy'],
+      lab: ['Harish', 'Kulkarni'],
+      pharmacy: ['Leela', 'Menon'],
+      accounts: ['Arun', 'Joshi'],
+    },
+    doctor: {
+      first: 'Sana',
+      last: 'Qureshi',
+      specialisation: 'Internal Medicine',
+      reg: 'DEMO-REG-3001',
+    },
+  },
+] as const;
+
+const PARTNER_ROLES: Record<keyof (typeof PARTNER_HOSPITALS)[number]['staff'], Role> = {
+  admin: 'HOSPITAL_ADMIN',
+  nurse: 'NURSE',
+  reception: 'RECEPTIONIST',
+  lab: 'LAB_TECHNICIAN',
+  pharmacy: 'PHARMACIST',
+  accounts: 'ACCOUNTANT',
+};
+
+/** Sign-in address of a partner-hospital account, e.g. admin.greenfield@demo.medcore.example. */
+export const partnerEmail = (role: string, hospital: string) => demoEmail(`${role}.${hospital}`);
+
+export async function seedPartnerHospitals(prisma: PrismaClient, password: string) {
+  const now = new Date();
+  const created: string[] = [];
+  let passwordHash: string | undefined;
+  const hashOnce = async () => (passwordHash ??= await hash(password, BCRYPT_COST));
+  for (const h of PARTNER_HOSPITALS) {
+    const existing = await prisma.hospital.findUnique({ where: { id: h.id } });
+    if (existing && existing.code !== h.code)
+      throw new Error(
+        `The demo hospital id for ${h.name} is used by another hospital. Nothing was changed.`,
+      );
+    const codeOwner = await prisma.hospital.findUnique({ where: { code: h.code } });
+    if (codeOwner && codeOwner.id !== h.id)
+      throw new Error(
+        `The code ${h.code} already belongs to another hospital. Nothing was changed.`,
+      );
+    if (!existing) {
+      await prisma.hospital.create({
+        data: {
+          id: h.id,
+          name: h.name,
+          code: h.code,
+          email: demoEmail(`contact.${h.key}`),
+          phone: h.phone,
+          licenseNumber: h.licence,
+          status: 'VERIFIED',
+          verifiedAt: now,
+          timezone: TZ,
+        },
+      });
+      created.push(h.name);
+    }
+    for (const [deptId, name, description] of [
+      [h.dept.general, 'General Medicine', 'Adult outpatient care'],
+      [h.dept.lab, 'Laboratory', 'Pathology'],
+    ] as const) {
+      if (!(await prisma.department.findUnique({ where: { id: deptId } }))) {
+        await prisma.department.create({
+          data: { id: deptId, hospitalId: h.id, name, description },
+        });
+        created.push(`${h.key} department ${name}`);
+      }
+    }
+    const mine = async (email: string, role: Role) => {
+      const u = await prisma.user.findUnique({ where: { email } });
+      if (u && (u.hospitalId !== h.id || u.role !== role))
+        throw new Error(`${email} already belongs to another account. Nothing was changed.`);
+      return u;
+    };
+    for (const [key, [first, last]] of Object.entries(h.staff) as [
+      keyof typeof PARTNER_ROLES,
+      readonly [string, string],
+    ][]) {
+      const email = partnerEmail(key, h.key);
+      const role = PARTNER_ROLES[key];
+      if (await mine(email, role)) continue;
+      const pw = await hashOnce();
+      await prisma.$transaction(async (tx) => {
+        const u = await tx.user.create({
+          data: {
+            hospitalId: h.id,
+            email,
+            passwordHash: pw,
+            role,
+            firstName: first,
+            lastName: last,
+            emailVerifiedAt: now,
+          },
+        });
+        await tx.staffProfile.create({
+          data: {
+            hospitalId: h.id,
+            userId: u.id,
+            departmentId: key === 'lab' ? h.dept.lab : null,
+            isSeniorLabTechnician: key === 'lab',
+          },
+        });
+      });
+      created.push(email);
+    }
+    const docEmail = partnerEmail('doctor', h.key);
+    if (!(await mine(docEmail, 'DOCTOR'))) {
+      const pw = await hashOnce();
+      const validFrom = new Date(`${localDate(now, TZ)}T00:00:00.000Z`);
+      validFrom.setUTCDate(validFrom.getUTCDate() - 1);
+      await prisma.$transaction(async (tx) => {
+        const u = await tx.user.create({
+          data: {
+            hospitalId: h.id,
+            email: docEmail,
+            passwordHash: pw,
+            role: 'DOCTOR',
+            firstName: h.doctor.first,
+            lastName: h.doctor.last,
+            emailVerifiedAt: now,
+          },
+        });
+        const doc = await tx.doctor.create({
+          data: {
+            hospitalId: h.id,
+            userId: u.id,
+            registrationNumber: h.doctor.reg,
+            specialisation: h.doctor.specialisation,
+            qualification: 'MBBS, MD',
+            bio: 'Demo doctor for this hospital.',
+            consultationFee: new Prisma.Decimal('500.00'),
+          },
+        });
+        await tx.doctorDepartment.create({
+          data: { hospitalId: h.id, doctorId: doc.id, departmentId: h.dept.general },
+        });
+        for (const weekday of WEEKDAYS)
+          await tx.doctorSchedule.create({
+            data: {
+              hospitalId: h.id,
+              doctorId: doc.id,
+              departmentId: h.dept.general,
+              weekday,
+              startTime: time('09:00'),
+              endTime: time('18:00'),
+              slotMinutes: 15,
+              validFrom,
+            },
+          });
+      });
+      created.push(docEmail);
+    }
+  }
+  return created;
+}
+
+/** Repository-root files (git-ignored) holding the demo password and the access guide. */
+const REPO_ROOT = resolve(__dirname, '../../../..');
+export const DEMO_CREDENTIALS_FILE = 'demo-credentials.local.txt';
+export const DEMO_ACCESS_FILE = 'demo-access.local.md';
+
+/**
+ * The shared demo password: DEMO_PASSWORD if set; otherwise the one saved by an earlier run;
+ * otherwise a new random one, saved (owner-only file) before any account uses it, so it can
+ * always be retrieved and a later run keeps using the same password. Never printed.
+ */
+export function resolveDemoPassword(
+  env: NodeJS.ProcessEnv,
+  dir = REPO_ROOT,
+): { password: string; source: 'env' | 'file' | 'generated' } {
+  if (env.DEMO_PASSWORD) return { password: env.DEMO_PASSWORD, source: 'env' };
+  const file = resolve(dir, DEMO_CREDENTIALS_FILE);
+  if (existsSync(file)) {
+    const m = /^password: (.+)$/m.exec(readFileSync(file, 'utf8'));
+    if (!m)
+      throw new Error(`${DEMO_CREDENTIALS_FILE} has no "password:" line. Nothing was changed.`);
+    return { password: m[1]!.trim(), source: 'file' };
+  }
+  // 24 url-safe characters, then a fixed letter and digit so the password rules always hold.
+  const password = `${randomBytes(18).toString('base64url')}a7`;
+  writeFileSync(
+    file,
+    `# MedCore HMS demo accounts: shared password (git-ignored; do not commit)\npassword: ${password}\n`,
+    { mode: 0o600, flag: 'wx' },
+  );
+  chmodSync(file, 0o600);
+  return { password, source: 'generated' };
+}
+
+interface GuideAccount {
+  email: string;
+  role: string;
+  name: string;
+}
+interface GuideHospital {
+  name: string;
+  code: string;
+  status: string;
+  accounts: GuideAccount[];
+}
+
+/** The access guide, built only from what is in the database (codes, accounts and roles). */
+export function renderAccessGuide(
+  site: string,
+  password: string,
+  hospitals: GuideHospital[],
+): string {
+  const rows = (a: GuideAccount[]) =>
+    a
+      .map((x) => `| ${x.role.replace(/_/g, ' ').toLowerCase()} | ${x.name} | \`${x.email}\` |`)
+      .join('\n');
+  return [
+    '# MedCore HMS: demo access (confidential, do not commit)',
+    '',
+    `Site: ${site}`,
+    `Sign in: ${site}/login`,
+    `Password for every demo account below: \`${password}\``,
+    '',
+    'Demo hospitals and their codes (patients use the code on the registration page):',
+    '',
+    '| Hospital | Code | Status |',
+    '| --- | --- | --- |',
+    ...hospitals.map((h) => `| ${h.name} | \`${h.code}\` | ${h.status} |`),
+    '',
+    ...hospitals.flatMap((h) => [
+      `## ${h.name} (code \`${h.code}\`)`,
+      '',
+      '| Role | Name | Email |',
+      '| --- | --- | --- |',
+      rows(h.accounts),
+      '',
+    ]),
+    'Product-demo patient: `' +
+      demoEmail('ananya') +
+      '` (Sunrise; appointments, consultation, prescription, lab result, paid bill and notifications).',
+    '',
+  ].join('\n');
+}
+
+export async function writeAccessGuide(
+  prisma: PrismaClient,
+  site: string,
+  password: string,
+  dir = REPO_ROOT,
+): Promise<string> {
+  const ids = [DEMO_IDS.hospital, ...PARTNER_HOSPITALS.map((h) => h.id)];
+  const hospitals = await prisma.hospital.findMany({
+    where: { id: { in: ids } },
+    select: { id: true, name: true, code: true, status: true },
+  });
+  const users = await prisma.user.findMany({
+    where: { hospitalId: { in: ids }, email: { endsWith: `@${DEMO_DOMAIN}` } },
+    select: { email: true, role: true, firstName: true, lastName: true, hospitalId: true },
+    orderBy: [{ role: 'asc' }, { email: 'asc' }],
+  });
+  const guide = renderAccessGuide(
+    site,
+    password,
+    ids
+      .map((hid) => hospitals.find((h) => h.id === hid))
+      .filter((h): h is NonNullable<typeof h> => Boolean(h))
+      .map((h) => ({
+        name: h.name,
+        code: h.code,
+        status: h.status,
+        accounts: users
+          .filter((u) => u.hospitalId === h.id)
+          .map((u) => ({ email: u.email, role: u.role, name: `${u.firstName} ${u.lastName}` })),
+      })),
+  );
+  const file = resolve(dir, DEMO_ACCESS_FILE);
+  writeFileSync(file, guide, { mode: 0o600 });
+  chmodSync(file, 0o600);
+  return file;
 }
 
 /**
@@ -1207,9 +1533,13 @@ export async function runStory(
 
 async function main(): Promise<void> {
   const db = assertSafeDemoTarget(process.env);
-  const password = process.env.DEMO_PASSWORD ?? '';
+  const { password, source } = resolveDemoPassword(process.env);
   const problem = checkPassword(password, demoEmail('admin'));
-  if (problem) throw new Error(`DEMO_PASSWORD in .env is not usable: ${problem}`);
+  if (problem) throw new Error(`The demo password is not usable: ${problem}`);
+  if (source !== 'env')
+    log(
+      `Demo password: ${source === 'generated' ? 'generated and saved' : 'read from'} ${DEMO_CREDENTIALS_FILE} (not shown).`,
+    );
   if (password === process.env.E2E_PASSWORD)
     throw new Error('DEMO_PASSWORD must differ from E2E_PASSWORD.');
 
@@ -1218,6 +1548,18 @@ async function main(): Promise<void> {
   try {
     log(`Database: ${db}. Demo hospital: Sunrise Multispeciality Hospital (Demo).`);
     const created = await seedFoundation(prisma, password);
+    const partners = await seedPartnerHospitals(prisma, password);
+    log(
+      partners.length
+        ? `Partner hospitals: created ${partners.length} rows/accounts.`
+        : 'Partner hospitals: already present; nothing changed.',
+    );
+    const guide = await writeAccessGuide(
+      prisma,
+      demoApiUrl(process.env) ?? 'http://localhost:3000',
+      password,
+    );
+    log(`Access guide (with the password; git-ignored): ${guide}`);
     log(
       created.length
         ? `Foundation: created ${created.length} rows/accounts.`

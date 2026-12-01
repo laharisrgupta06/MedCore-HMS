@@ -60,3 +60,7 @@ backups/
 
 # Local AI-assistant scratch output (never committed)
 Claude outputs/
+
+# Demo seed output: shared demo password and access guide (never committed)
+demo-credentials.local.txt
+demo-access.local.md

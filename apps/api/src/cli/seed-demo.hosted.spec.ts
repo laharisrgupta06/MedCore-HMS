@@ -4,10 +4,22 @@ import {
   DEMO_DOCTORS,
   DEMO_IDS,
   DEMO_PORTAL_PATIENTS,
+  DEMO_ACCESS_FILE,
+  DEMO_CREDENTIALS_FILE,
+  PARTNER_HOSPITALS,
   assertApiSeesDemoHospital,
   demoEmail,
+  partnerEmail,
+  renderAccessGuide,
+  resolveDemoPassword,
   seedFoundation,
+  seedPartnerHospitals,
+  writeAccessGuide,
 } from './seed-demo';
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { checkPassword } from '@medcore/types';
 
 /**
  * A strict in-memory database: it answers only the reads and creates the foundation needs.
@@ -35,6 +47,19 @@ function strictDb() {
               creates.push(m);
               return Promise.resolve(row);
             };
+          if (op === 'findMany')
+            return ({ where }: { where: Record<string, unknown> }) =>
+              Promise.resolve(
+                table(m).filter((r) =>
+                  Object.entries(where).every(([k, v]) => {
+                    if (v && typeof v === 'object' && 'in' in v)
+                      return (v as { in: unknown[] }).in.includes(r[k]);
+                    if (v && typeof v === 'object' && 'endsWith' in v)
+                      return String(r[k]).endsWith((v as { endsWith: string }).endsWith);
+                    return r[k] === v;
+                  }),
+                ),
+              );
           if (op === 'count')
             return ({ where }: { where: Record<string, unknown> }) =>
               Promise.resolve(
@@ -165,5 +190,104 @@ describe('hosted mode: the deployed API must use the seeded database', () => {
     await expect(assertApiSeesDemoHospital(API, PASSWORD)).rejects.toThrow(
       expect.objectContaining({ message: expect.not.stringContaining(PASSWORD) }),
     );
+  });
+});
+
+describe('partner demo hospitals (Greenfield, CityCare)', () => {
+  jest.setTimeout(60_000);
+
+  it('creates each hospital once, verified, with its own code, staff and doctor; a rerun changes nothing', async () => {
+    const { db, creates, table } = strictDb();
+    await seedFoundation(db, PASSWORD);
+    await seedPartnerHospitals(db, PASSWORD);
+    const codes = table('hospital').map((h) => h.code);
+    expect(codes.sort()).toEqual(['DEMOCITY', 'DEMOGREEN', 'DEMOSUN']);
+    for (const h of PARTNER_HOSPITALS) {
+      expect(table('hospital').find((x) => x.id === h.id)).toMatchObject({
+        code: h.code,
+        status: 'VERIFIED',
+      });
+      const staff = table('user').filter((u) => u.hospitalId === h.id);
+      expect(staff.map((u) => u.role).sort()).toEqual([
+        'ACCOUNTANT',
+        'DOCTOR',
+        'HOSPITAL_ADMIN',
+        'LAB_TECHNICIAN',
+        'NURSE',
+        'PHARMACIST',
+        'RECEPTIONIST',
+      ]);
+      expect(staff.find((u) => u.role === 'HOSPITAL_ADMIN')!.email).toBe(
+        partnerEmail('admin', h.key),
+      );
+      // A doctor needs a schedule to be bookable: one row per weekday.
+      expect(table('doctorSchedule').filter((x) => x.hospitalId === h.id)).toHaveLength(7);
+    }
+    const emails = table('user').map((u) => u.email);
+    expect(new Set(emails).size).toBe(emails.length);
+    expect(JSON.stringify(table('user'))).not.toContain(PASSWORD);
+
+    const before = creates.length;
+    await expect(seedPartnerHospitals(db, PASSWORD)).resolves.toEqual([]);
+    expect(creates.length).toBe(before);
+  });
+
+  it('refuses a demo code already used by another hospital, changing nothing', async () => {
+    const { db, table } = strictDb();
+    table('hospital').push({ id: 'real-hospital', code: 'DEMOGREEN', name: 'A real hospital' });
+    await expect(seedPartnerHospitals(db, PASSWORD)).rejects.toThrow(/DEMOGREEN already belongs/);
+    expect(table('hospital')).toHaveLength(1);
+    expect(table('user')).toHaveLength(0);
+  });
+});
+
+describe('demo password and access guide', () => {
+  const dir = () => mkdtempSync(join(tmpdir(), 'medcore-demo-'));
+
+  it('uses DEMO_PASSWORD when set and writes nothing', () => {
+    const d = dir();
+    expect(resolveDemoPassword({ DEMO_PASSWORD: PASSWORD }, d)).toEqual({
+      password: PASSWORD,
+      source: 'env',
+    });
+    expect(() => statSync(join(d, DEMO_CREDENTIALS_FILE))).toThrow();
+  });
+
+  it('otherwise generates a valid password once, saves it owner-only, and reuses it', () => {
+    const d = dir();
+    const first = resolveDemoPassword({}, d);
+    expect(first.source).toBe('generated');
+    expect(checkPassword(first.password, demoEmail('admin'))).toBeNull();
+    expect(statSync(join(d, DEMO_CREDENTIALS_FILE)).mode & 0o777).toBe(0o600);
+    expect(resolveDemoPassword({}, d)).toEqual({ password: first.password, source: 'file' });
+  });
+
+  it('refuses a credentials file without a password line instead of guessing', () => {
+    const d = dir();
+    writeFileSync(join(d, DEMO_CREDENTIALS_FILE), 'nothing here\n');
+    expect(() => resolveDemoPassword({}, d)).toThrow(/no "password:" line/);
+  });
+
+  it('writes the guide from the database: real codes, accounts and roles', async () => {
+    const { db } = strictDb();
+    await seedFoundation(db, PASSWORD);
+    await seedPartnerHospitals(db, PASSWORD);
+    const d = dir();
+    const file = await writeAccessGuide(db, 'https://medcore-demo.example.com', PASSWORD, d);
+    expect(file).toBe(join(d, DEMO_ACCESS_FILE));
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    const guide = readFileSync(file, 'utf8');
+    for (const code of ['DEMOSUN', 'DEMOGREEN', 'DEMOCITY']) expect(guide).toContain(`\`${code}\``);
+    for (const e of [
+      demoEmail('evaluator'),
+      demoEmail('ananya'),
+      partnerEmail('admin', 'citycare'),
+    ])
+      expect(guide).toContain(e);
+    expect(guide).toContain('https://medcore-demo.example.com/login');
+  });
+
+  it('renders nothing it was not given', () => {
+    expect(renderAccessGuide('https://x.example', 'pw-1234567890', [])).not.toMatch(/DEMO[A-Z]+/);
   });
 });
