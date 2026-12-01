@@ -64,3 +64,6 @@ Claude outputs/
 # Demo seed output: shared demo password and access guide (never committed)
 demo-credentials.local.txt
 demo-access.local.md
+
+# Local AI-assistant workspace (not part of the project)
+.claude/
