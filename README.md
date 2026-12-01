@@ -90,4 +90,7 @@ Every response uses the PRD envelope:
 
 ## Demo credentials
 
-Added in Phase 14 with the seeded demo data (one login per role).
+Three fictional demo hospitals (codes `DEMOSUN`, `DEMOGREEN`, `DEMOCITY`) with one login per role and a
+populated patient: see [docs/DEMO_GUIDE.md](docs/DEMO_GUIDE.md). The setup command and its safety rules are
+in `apps/api/src/cli/seed-demo.ts`; the shared password is written only to the git-ignored
+`demo-credentials.local.txt` and `demo-access.local.md`.
