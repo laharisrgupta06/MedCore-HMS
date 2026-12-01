@@ -83,7 +83,7 @@ const at = (h: number, m = 0) => new Date(Date.UTC(2031, 0, 15, h, m));
 beforeAll(requireMigration);
 
 describe('T-MIG-001: database objects exist', () => {
-  it('has 55 tables, 66 triggers, three exclusion constraints and the extensions', async () => {
+  it('has 56 tables, 66 triggers, three exclusion constraints and the extensions', async () => {
     const [tables] = await prisma.$queryRaw<{ c: bigint }[]>`
       SELECT count(*) AS c FROM information_schema.tables
       WHERE table_schema = 'public' AND table_name <> '_prisma_migrations'`;
@@ -99,7 +99,8 @@ describe('T-MIG-001: database objects exist', () => {
     // 5 tables, 11 triggers and 1 exclusion constraint (measured on PostgreSQL 16, T-MIG-TAX-001).
     // M-11b adds 4 tables and 11 triggers (measured on PostgreSQL 16, T-MIG-INV-001; named below).
     // M-12 adds 2 triggers; M-13 and M-15 add none (measured on PostgreSQL 16; named below).
-    expect(Number(tables!.c)).toBe(55);
+    // M-16 adds the stored_objects table (file bytes for FILE_STORAGE_DRIVER=database).
+    expect(Number(tables!.c)).toBe(56);
     expect(Number(triggers!.c)).toBe(66);
     expect(Number(exclusions!.c)).toBe(3);
     expect(ext.map((e) => e.extname)).toEqual(expect.arrayContaining(['pgcrypto', 'btree_gist']));

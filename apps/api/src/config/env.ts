@@ -48,6 +48,11 @@ export const envSchema = z
     MAIL_FROM: z.string().min(3).default('MedCore HMS <no-reply@medcore.local>'),
     /** Local file storage root (development; S3-compatible storage is configured at deployment). */
     FILE_STORAGE_DIR: z.string().min(1).default('var/storage'),
+    /**
+     * Where uploaded file bytes live: "disk" (FILE_STORAGE_DIR, the default) or "database" (the
+     * stored_objects table), for hosts whose disk is wiped on every deploy.
+     */
+    FILE_STORAGE_DRIVER: z.enum(['disk', 'database']).default('disk'),
     /** SMS delivery: "dev-inbox" (local only, DEC-011) or "twilio". */
     SMS_PROVIDER: z.enum(['dev-inbox', 'twilio']).default('dev-inbox'),
     TWILIO_ACCOUNT_SID: z.string().default(''),

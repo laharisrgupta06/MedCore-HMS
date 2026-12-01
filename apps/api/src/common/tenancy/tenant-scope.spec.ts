@@ -5,8 +5,10 @@ const H = '11111111-1111-4111-8111-111111111111';
 const OTHER = '22222222-2222-4222-8222-222222222222';
 
 describe('tenant scoping of Prisma operations (TEN-002/003)', () => {
-  it('knows the 51 hospital-scoped models and leaves the 4 global ones alone', () => {
+  it('knows the 51 hospital-scoped models and leaves the 5 global ones alone', () => {
     expect(TENANT_MODELS.size).toBe(51);
+    // M-16: stored file bytes are global; each file is reached through its scoped FileAttachment.
+    expect(TENANT_MODELS.has('StoredObject')).toBe(false);
     // M-08: the nightly expiry results are hospital-scoped like every other hospital table.
     expect(TENANT_MODELS.has('ExpiryReport')).toBe(true);
     expect(TENANT_MODELS.has('PrescriptionEvent')).toBe(true);
