@@ -62,9 +62,8 @@ interface Envelope<T> {
 }
 
 async function rawRequest<T>(path: string, init: RequestInit): Promise<Envelope<T>> {
-  let res: Response;
-  try {
-    res = await fetch(`${API_BASE}${path}`, {
+  const request = () =>
+    fetch(`${API_BASE}${path}`, {
       ...init,
       credentials: 'same-origin',
       headers: {
@@ -74,12 +73,23 @@ async function rawRequest<T>(path: string, init: RequestInit): Promise<Envelope<
         ...init.headers,
       },
     });
+  let res: Response;
+  try {
+    res = await request();
   } catch {
-    throw new ApiClientError(
-      'NETWORK_ERROR',
-      'Could not reach the server. Check your connection and try again.',
-      0,
-    );
+    // fetch rejects only when no HTTP response arrived at all. Safari can reuse a pooled
+    // connection the server side already closed and then fails POST requests this way without
+    // sending them (it retries only GETs itself). One retry opens a fresh connection; a request
+    // that got any response, including an error, is never repeated.
+    try {
+      res = await request();
+    } catch {
+      throw new ApiClientError(
+        'NETWORK_ERROR',
+        'Could not reach the server. Check your connection and try again.',
+        0,
+      );
+    }
   }
 
   let body: { success?: boolean; data?: T; meta?: PaginationMeta; error?: ApiErrorBody };
