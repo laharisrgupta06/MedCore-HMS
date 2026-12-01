@@ -6,6 +6,8 @@ import {
   DEMO_IDS,
   DEMO_PORTAL_PATIENTS,
   assertSafeDemoTarget,
+  demoApiUrl,
+  demoEmail,
   signaturePng,
 } from './seed-demo';
 
@@ -56,6 +58,71 @@ describe('Demo seed safety', () => {
   it('never puts the database password in an error message', () => {
     expect(() => assertSafeDemoTarget({ ...ok, DEMO_CONFIRM_DB: 'x' })).toThrow(
       expect.not.objectContaining({ message: expect.stringContaining('secret-pw') }),
+    );
+  });
+});
+
+describe('Demo seed deployed mode (DEMO_API_URL)', () => {
+  const hosted = {
+    DATABASE_URL: 'postgresql://u:secret-pw@ep-demo-123.aws.neon.tech/neondb?sslmode=require',
+    DEMO_CONFIRM_DB: 'neondb',
+    NODE_ENV: 'development',
+    DEMO_API_URL: 'https://medcore-demo.example.com',
+    SMTP_HOST: 'smtp.example.com',
+    PAYMENT_PROVIDER: 'none',
+  };
+
+  it('accepts a confirmed hosted database; the local mail and payment checks do not apply', () => {
+    expect(assertSafeDemoTarget(hosted)).toBe('neondb');
+  });
+
+  it('still requires confirmation, refuses production and the test databases', () => {
+    expect(() => assertSafeDemoTarget({ ...hosted, DEMO_CONFIRM_DB: undefined })).toThrow(
+      /DEMO_CONFIRM_DB=neondb/,
+    );
+    expect(() => assertSafeDemoTarget({ ...hosted, NODE_ENV: 'production' })).toThrow(/production/);
+    expect(() =>
+      assertSafeDemoTarget({
+        ...hosted,
+        DATABASE_URL: 'postgresql://u:p@ep-demo-123.aws.neon.tech/medcore_e2e',
+        DEMO_CONFIRM_DB: 'medcore_e2e',
+      }),
+    ).toThrow(/test database/);
+  });
+
+  it('refuses a local database, so a deployed story never mixes with local rows', () => {
+    for (const host of ['localhost', '127.0.0.1', 'postgres'])
+      expect(() =>
+        assertSafeDemoTarget({
+          ...hosted,
+          DATABASE_URL: `postgresql://u:secret-pw@${host}:5432/neondb`,
+        }),
+      ).toThrow(/local database/);
+  });
+
+  it('accepts only an https site address, and never echoes the URL or password', () => {
+    expect(demoApiUrl({})).toBeNull();
+    expect(demoApiUrl({ DEMO_API_URL: 'https://medcore-demo.example.com/' })).toBe(
+      'https://medcore-demo.example.com',
+    );
+    for (const bad of [
+      'http://medcore-demo.example.com',
+      'https://medcore-demo.example.com/api',
+      'https://user:pw@medcore-demo.example.com',
+      'https://medcore-demo.example.com/?x=1',
+      'not a url',
+    ])
+      expect(() => demoApiUrl({ DEMO_API_URL: bad })).toThrow(
+        expect.not.objectContaining({ message: expect.stringContaining('pw') }),
+      );
+    expect(() => assertSafeDemoTarget({ ...hosted, DEMO_CONFIRM_DB: 'x' })).toThrow(
+      expect.not.objectContaining({ message: expect.stringContaining('secret-pw') }),
+    );
+  });
+
+  it('has a dedicated hospital-admin evaluator login', () => {
+    expect(DEMO_ACCOUNTS).toContainEqual(
+      expect.objectContaining({ email: demoEmail('evaluator'), role: 'HOSPITAL_ADMIN' }),
     );
   });
 });

@@ -16,7 +16,16 @@
  * Safety: refuses production, refuses the E2E and integration databases, requires the database
  * name to be confirmed (DEMO_CONFIRM_DB), requires a local mail server (welcome e-mails go to the
  * development inbox; demo addresses use the reserved example domain), and never deletes or
- * updates rows it did not create in this run. The password comes from DEMO_PASSWORD (.env); it is
+ * updates rows it did not create in this run.
+ *
+ * Deployed mode (DEMO_API_URL=https://<deployed site>): for a hosted demo. The foundation is written
+ * to the confirmed DATABASE_URL as above, but the story runs through the deployed API instead of an
+ * API started in this process, so clinical notes are encrypted with the deployed encryption key and
+ * files go to the deployed storage, exactly as for real users. Before the story starts, the demo
+ * admin signs in through that API and must see the demo hospital: this proves the deployed API
+ * uses the same database. The local mail and payment checks do not apply (they protect the API
+ * this process would otherwise start); the deployed API uses its own settings, and the one online
+ * payment of the story is recorded in cash because production has no test checkout. The password comes from DEMO_PASSWORD (.env); it is
  * never printed or stored in the repository. API dates follow the hospital's time zone; the API
  * refuses back-dated bookings, so the demo history is dated on the day the seed runs.
  */
@@ -56,6 +65,15 @@ export function assertSafeDemoTarget(env: NodeJS.ProcessEnv): string {
     throw new Error(
       `The target database is "${name}". Rerun with DEMO_CONFIRM_DB=${name} to confirm it is the one you mean.`,
     );
+  if (demoApiUrl(env)) {
+    // A deployed API never uses a database on this computer: refuse rather than mix the two.
+    const host = new URL(env.DATABASE_URL).hostname.toLowerCase();
+    if (['localhost', '127.0.0.1', '::1', '[::1]', 'postgres'].includes(host))
+      throw new Error(
+        'DEMO_API_URL is set, but DATABASE_URL points to a local database. Use the database the deployed API uses.',
+      );
+    return name;
+  }
   const mail = (env.SMTP_HOST ?? 'localhost').toLowerCase();
   if (!LOCAL_MAIL_HOSTS.includes(mail))
     throw new Error(
@@ -64,6 +82,27 @@ export function assertSafeDemoTarget(env: NodeJS.ProcessEnv): string {
   if (env.PAYMENT_PROVIDER && env.PAYMENT_PROVIDER !== 'fake')
     throw new Error('Refusing to seed: payments must use the development test provider.');
   return name;
+}
+
+/**
+ * The deployed API to run the story through (DEMO_API_URL), or null for an API started in this
+ * process. Only an https origin is accepted, so credentials never travel unencrypted.
+ */
+export function demoApiUrl(env: NodeJS.ProcessEnv): string | null {
+  const raw = env.DEMO_API_URL?.trim();
+  if (!raw) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error('DEMO_API_URL is not a valid URL.');
+  }
+  if (url.protocol !== 'https:') throw new Error('DEMO_API_URL must start with https://.');
+  if (url.username || url.password || url.search || url.hash || !['', '/'].includes(url.pathname))
+    throw new Error(
+      'DEMO_API_URL must be the site address only, for example https://example.onrender.com.',
+    );
+  return url.origin;
 }
 
 export const demoEmail = (local: string) => `${local}@${DEMO_DOMAIN}`;
@@ -80,6 +119,8 @@ type Account = {
 /** The accounts evaluators sign in with (canSignIn defaults to true). */
 export const DEMO_ACCOUNTS: Account[] = [
   { email: demoEmail('admin'), role: 'HOSPITAL_ADMIN', first: 'Priya', last: 'Raman' },
+  /** A dedicated hospital-admin login for mentors and evaluators, so the named staff stay intact. */
+  { email: demoEmail('evaluator'), role: 'HOSPITAL_ADMIN', first: 'Demo', last: 'Evaluator' },
   {
     email: demoEmail('nurse'),
     role: 'NURSE',
@@ -444,7 +485,12 @@ const addDays = (ymd: string, days: number) => {
   return d.toISOString().slice(0, 10);
 };
 
-export async function runStory(prisma: PrismaClient, base: string, password: string) {
+export async function runStory(
+  prisma: PrismaClient,
+  base: string,
+  password: string,
+  { testCheckout = true }: { testCheckout?: boolean } = {},
+) {
   const hospitalId = DEMO_IDS.hospital;
   const today = localDate(new Date(), TZ);
   const as = (local: string) => signIn(base, demoEmail(local), password);
@@ -1057,12 +1103,19 @@ export async function runStory(prisma: PrismaClient, base: string, password: str
   });
   // Lakshmi: part-paid in cash; the rest outstanding.
   await reception.post(`/api/invoices/${issued.lakshmi!.id}/payments/cash`, { amount: '300.00' });
-  // Aarav: paid through the development test checkout (no real provider is contacted).
-  const checkout = await reception.post<{ payment: Data }>(
-    `/api/invoices/${issued.aarav!.id}/payments/checkout`,
-    { method: 'RAZORPAY_UPI' },
-  );
-  await reception.post(`/api/payments/${checkout.payment.id}/simulate`, { outcome: 'SUCCEEDED' });
+  // Aarav: paid through the development test checkout (no real provider is contacted). A deployed
+  // API has no test checkout, so there the payment is recorded in cash.
+  if (testCheckout) {
+    const checkout = await reception.post<{ payment: Data }>(
+      `/api/invoices/${issued.aarav!.id}/payments/checkout`,
+      { method: 'RAZORPAY_UPI' },
+    );
+    await reception.post(`/api/payments/${checkout.payment.id}/simulate`, { outcome: 'SUCCEEDED' });
+  } else {
+    await reception.post(`/api/invoices/${issued.aarav!.id}/payments/cash`, {
+      amount: await balance(issued.aarav!.id),
+    });
+  }
   // Vikram: insurance claim approved and settled by the insurer (TPA), posted to the bill.
   const vikramDue = await balance(issued.vikram!.id);
   const claimV = await reception.post(`/api/invoices/${issued.vikram!.id}/claims`, {
@@ -1177,11 +1230,24 @@ async function main(): Promise<void> {
       throw new Error(
         'The demo story was started before and stopped part-way (catalogue rows exist but no appointments). Nothing was changed; this needs a decision from the owner, not an automatic clean-up.',
       );
-    app = await NestFactory.create(AppModule, { rawBody: true, logger: ['error', 'warn'] });
-    configureApp(app, { corsOrigins: [] });
-    await app.listen(0, '127.0.0.1');
-    const address = app.getHttpServer().address() as { port: number };
-    await runStory(prisma, `http://127.0.0.1:${address.port}`, password);
+    const remote = demoApiUrl(process.env);
+    if (remote) {
+      // The deployed API must read the database the foundation was just written to.
+      const admin = await signIn(remote, demoEmail('admin'), password);
+      const me = await admin.get<{ user: { hospitalId: string | null } }>('/api/auth/me');
+      if (me.user.hospitalId !== DEMO_IDS.hospital)
+        throw new Error(
+          'The deployed API does not see the demo hospital. Nothing more was changed.',
+        );
+      log(`Deployed API ${remote} uses this database; running the story through it.`);
+      await runStory(prisma, remote, password, { testCheckout: false });
+    } else {
+      app = await NestFactory.create(AppModule, { rawBody: true, logger: ['error', 'warn'] });
+      configureApp(app, { corsOrigins: [] });
+      await app.listen(0, '127.0.0.1');
+      const address = app.getHttpServer().address() as { port: number };
+      await runStory(prisma, `http://127.0.0.1:${address.port}`, password);
+    }
     log('Story: created through the API.');
   } finally {
     await app?.close();
