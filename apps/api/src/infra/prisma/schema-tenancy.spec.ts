@@ -24,7 +24,14 @@ const models: ModelInfo[] = [...schema.matchAll(/^model (\w+) \{\n([\s\S]*?)^\}/
  * Tables that are deliberately not owned by one hospital. StatutoryRoomTaxRule (M-11a) is platform
  * reference data: the statutory room rule applies to every hospital and is append-only (R-13).
  */
-const GLOBAL_MODELS = ['Hospital', 'Icd10Code', 'StatutoryRoomTaxRule', 'WebhookEvent'];
+const GLOBAL_MODELS = [
+  'Hospital',
+  'Icd10Code',
+  'StatutoryRoomTaxRule',
+  'WebhookEvent',
+  // Stored file bytes (FILE_STORAGE_DRIVER=database): reached only through a scoped FileAttachment.
+  'StoredObject',
+];
 /** Platform-level rows (Super Admin activity) may have no hospital. */
 const OPTIONAL_TENANT_MODELS = ['User', 'Notification', 'NotificationDelivery', 'AuditLog'];
 /** Relations from required-tenant models that intentionally stay single-column. */
@@ -36,7 +43,7 @@ const SINGLE_COLUMN_ALLOWED = [
 
 describe('schema multi-tenancy rules', () => {
   it('parses the expected number of models', () => {
-    expect(models.length).toBe(55); // M-11b adds 4 hospital-scoped models
+    expect(models.length).toBe(56); // M-11b adds 4 hospital-scoped models; M-16 adds StoredObject (global)
   });
 
   it('every model carries hospitalId unless it is a documented global model', () => {
