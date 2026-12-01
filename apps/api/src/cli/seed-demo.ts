@@ -479,6 +479,18 @@ async function signIn(base: string, email: string, password: string) {
 }
 type Client = Awaited<ReturnType<typeof signIn>>;
 
+/**
+ * Hosted mode: the deployed API must read the database the foundation was just written to. The
+ * demo admin signs in through it normally; the story runs only if that session belongs to the
+ * demo hospital. Throws otherwise (nothing more is written).
+ */
+export async function assertApiSeesDemoHospital(api: string, password: string): Promise<void> {
+  const admin = await signIn(api, demoEmail('admin'), password);
+  const me = await admin.get<{ user: { hospitalId: string | null } }>('/api/auth/me');
+  if (me.user.hospitalId !== DEMO_IDS.hospital)
+    throw new Error('The deployed API does not see the demo hospital. Nothing more was changed.');
+}
+
 const addDays = (ymd: string, days: number) => {
   const d = new Date(`${ymd}T00:00:00.000Z`);
   d.setUTCDate(d.getUTCDate() + days);
@@ -1232,13 +1244,8 @@ async function main(): Promise<void> {
       );
     const remote = demoApiUrl(process.env);
     if (remote) {
-      // The deployed API must read the database the foundation was just written to.
-      const admin = await signIn(remote, demoEmail('admin'), password);
-      const me = await admin.get<{ user: { hospitalId: string | null } }>('/api/auth/me');
-      if (me.user.hospitalId !== DEMO_IDS.hospital)
-        throw new Error(
-          'The deployed API does not see the demo hospital. Nothing more was changed.',
-        );
+      await assertApiSeesDemoHospital(remote, password);
+
       log(`Deployed API ${remote} uses this database; running the story through it.`);
       await runStory(prisma, remote, password, { testCheckout: false });
     } else {
